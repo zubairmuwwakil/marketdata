@@ -75,7 +75,25 @@ public class QuoteService {
         this.clock = clock;
     }
 
+    /**
+     * Cache-first read path: the provider is called only for symbols the cache
+     * cannot answer freshly. This is what consumers and page renders use.
+     */
     public QuoteBatch quote(List<String> requestedSymbols, AssetClass assetClass) {
+        return quote(requestedSymbols, assetClass, false);
+    }
+
+    /**
+     * @param forceRefresh call the provider for every symbol, ignoring the cache.
+     *
+     * <p>Reserved for the warm sweep. The cache-miss test is
+     * {@code cachedTradeDate.isBefore(expectedSession)}, so a candle already dated
+     * at the expected session is never re-fetched — which means a cache holding a
+     * <em>wrong</em> candle for the expected session can never repair itself. A
+     * sweep that defers to the cache is a no-op in precisely the case that needs
+     * it. Costs one provider call per symbol against a budget sized in thousands.
+     */
+    public QuoteBatch quote(List<String> requestedSymbols, AssetClass assetClass, boolean forceRefresh) {
         int cap = assetClass == AssetClass.CRYPTO
                 ? providerProperties.getBinance().getMaxSymbolsPerRequest()
                 : providerProperties.getYahoo().getMaxSymbolsPerRequest();
@@ -106,20 +124,21 @@ public class QuoteService {
         Map<String, LatestCandleRepository.LatestCandle> cached =
                 latestCandleRepository.findLatestFor(symbols);
 
-        List<String> needRefresh = symbols.stream()
+        List<String> needRefresh = forceRefresh ? symbols : symbols.stream()
                 .filter(symbol -> {
                     var hit = cached.get(symbol);
                     return hit == null || hit.tradeDate() == null || hit.tradeDate().isBefore(expectedSession);
                 })
                 .toList();
 
-        Map<String, QuotedCandle> fetched = needRefresh.isEmpty()
-                ? Map.of()
-                : refresh(needRefresh, assetClass);
+        RefreshOutcome refreshed = needRefresh.isEmpty()
+                ? RefreshOutcome.empty()
+                : refresh(needRefresh, assetClass, expectedSession);
 
         List<SymbolQuote> quotes = new ArrayList<>(symbols.size());
         for (String symbol : symbols) {
-            SymbolQuote quote = buildQuote(symbol, expectedSession, cached.get(symbol), fetched.get(symbol), assetClass);
+            SymbolQuote quote = buildQuote(symbol, expectedSession, cached.get(symbol),
+                    refreshed.resolved().get(symbol), refreshed.causes().get(symbol), assetClass);
             trackedSymbolRepository.recordResolution(symbol, quote.status().name());
             quotes.add(quote);
         }
@@ -128,15 +147,44 @@ public class QuoteService {
     }
 
     /**
+     * What a fan-out produced, and — for every symbol it did not produce a candle
+     * for — why not.
+     *
+     * <p>The cause is the whole point. A cached candle served after a timeout looks
+     * exactly like one served because the market has no newer close, and for weeks
+     * in 2026-08 that ambiguity hid a nightly fan-out that never once beat its
+     * deadline. A consumer must be able to tell "we could not reach the provider"
+     * from "there is nothing newer to have", because only the first is an outage.
+     */
+    record RefreshOutcome(Map<String, QuotedCandle> resolved, Map<String, String> causes) {
+        static RefreshOutcome empty() {
+            return new RefreshOutcome(Map.of(), Map.of());
+        }
+    }
+
+    /** Attempted, and the provider returned no candle for the symbol. */
+    static final String CAUSE_NO_DATA = "no_data";
+    /** Attempted, and the provider threw. */
+    static final String CAUSE_PROVIDER_ERROR = "provider_error";
+    /** Never attempted: the fan-out deadline expired first. The nightly-cron killer. */
+    static final String CAUSE_DEADLINE_EXCEEDED = "provider_deadline_exceeded";
+    /** Never attempted: the provider's daily call budget was already spent. */
+    static final String CAUSE_BUDGET_EXHAUSTED = "budget_exhausted";
+    /** Attempted, but the only candle on offer belongs to a session still trading. */
+    static final String CAUSE_SESSION_IN_PROGRESS = "session_in_progress";
+    /** No provider is registered for the asset class at all. */
+    static final String CAUSE_NO_PROVIDER = "no_provider";
+
+    /**
      * Fans out to the provider for symbols the cache cannot answer freshly.
      */
-    private Map<String, QuotedCandle> refresh(List<String> symbols, AssetClass assetClass) {
+    private RefreshOutcome refresh(List<String> symbols, AssetClass assetClass, LocalDate expectedSession) {
         LatestQuoteProvider defaultProvider;
         try {
             defaultProvider = providerRegistry.quoteProvider(assetClass);
         } catch (IllegalStateException ex) {
             log.warn("[quotes] no quote provider for {}: {}", assetClass, ex.getMessage());
-            return Map.of();
+            return new RefreshOutcome(Map.of(), causeForAll(symbols, CAUSE_NO_PROVIDER));
         }
 
         boolean enabled;
@@ -159,10 +207,11 @@ public class QuoteService {
         }
 
         if (!enabled) {
-            return Map.of();
+            return new RefreshOutcome(Map.of(), causeForAll(symbols, CAUSE_NO_PROVIDER));
         }
 
         Map<String, QuotedCandle> resolved = new ConcurrentHashMap<>();
+        Map<String, String> causes = new ConcurrentHashMap<>();
         Semaphore concurrency = new Semaphore(Math.max(1, maxConcurrency));
         // Worker threads do not inherit the request's ThreadLocal binding, so a
         // caller's own key would silently degrade to the app key without this.
@@ -184,10 +233,14 @@ public class QuoteService {
                                 try {
                                     Optional<QuotedCandle> quoted = userProvider.fetchLatestClose(symbol);
                                     if (quoted.isPresent()) {
-                                        resolved.put(symbol, quoted.get());
-                                        return null;
+                                        if (accept(symbol, quoted.get(), expectedSession, resolved, causes)) {
+                                            return null;
+                                        }
+                                    } else {
+                                        causes.put(symbol, CAUSE_NO_DATA);
                                     }
                                 } catch (RuntimeException ex) {
+                                    causes.put(symbol, CAUSE_PROVIDER_ERROR);
                                     log.warn("[quotes] user-keyed {} fetch failed for {}: {}",
                                             userProvider.sourceName(), symbol, ex.toString());
                                 }
@@ -197,11 +250,18 @@ public class QuoteService {
                             try {
                                 boolean hasUserKeyForDefault = credentials.containsKey(defaultProvider.sourceName());
                                 if (!hasUserKeyForDefault && !quotaService.tryConsumeOneCall(defaultProvider.sourceName(), dailyBudget)) {
+                                    causes.put(symbol, CAUSE_BUDGET_EXHAUSTED);
                                     log.info("[quotes] budget exhausted for {}; serving cached last-known", defaultProvider.sourceName());
                                     return null;
                                 }
-                                defaultProvider.fetchLatestClose(symbol).ifPresent(q -> resolved.put(symbol, q));
+                                Optional<QuotedCandle> quoted = defaultProvider.fetchLatestClose(symbol);
+                                if (quoted.isPresent()) {
+                                    accept(symbol, quoted.get(), expectedSession, resolved, causes);
+                                } else {
+                                    causes.put(symbol, CAUSE_NO_DATA);
+                                }
                             } catch (RuntimeException ex) {
+                                causes.put(symbol, CAUSE_PROVIDER_ERROR);
                                 log.warn("[quotes] {} refresh failed for {}: {}", defaultProvider.sourceName(), symbol, ex.toString());
                             }
                             return null;
@@ -219,8 +279,61 @@ public class QuoteService {
             Thread.currentThread().interrupt();
         }
 
+        // A symbol with neither a candle nor a recorded cause never got to run its
+        // provider call, or was cancelled mid-flight: invokeAll's timeout elapsed.
+        // This is the silent failure mode the whole RefreshOutcome exists to name.
+        int timedOut = 0;
+        for (String symbol : symbols) {
+            if (!resolved.containsKey(symbol) && !causes.containsKey(symbol)) {
+                causes.put(symbol, CAUSE_DEADLINE_EXCEEDED);
+                timedOut++;
+            }
+        }
+        if (timedOut > 0) {
+            log.warn("[quotes] fan-out deadline of {} elapsed with {}/{} symbol(s) unresolved; "
+                            + "serving cached last-known. Raise {}.fan-out-deadline if this recurs.",
+                    fanOutDeadline, timedOut, symbols.size(), assetClass == AssetClass.CRYPTO ? "binance" : "yahoo");
+        }
+
         persist(resolved);
-        return resolved;
+        return new RefreshOutcome(resolved, causes);
+    }
+
+    /**
+     * Takes a fetched candle only if it belongs to a session that has actually
+     * closed.
+     *
+     * <p>Yahoo's daily series includes the session in progress, so a page view at
+     * 10am returns a candle dated today whose "close" is the price at 10am. Storing
+     * that is doubly wrong: the number is not a close, and because the cache-miss
+     * test is {@code cachedTradeDate.isBefore(expectedSession)}, a candle already
+     * dated today can never be refreshed again today — the intraday price is
+     * frozen in as the official close. Crypto is unaffected: its expected session
+     * is the current UTC day, so a candle can never be ahead of it.
+     */
+    private boolean accept(String symbol,
+                           QuotedCandle quoted,
+                           LocalDate expectedSession,
+                           Map<String, QuotedCandle> resolved,
+                           Map<String, String> causes) {
+        LocalDate tradeDate = quoted.candle().tradeDate();
+        if (tradeDate != null && tradeDate.isAfter(expectedSession)) {
+            causes.put(symbol, CAUSE_SESSION_IN_PROGRESS);
+            log.debug("[quotes] {} returned an in-progress session {} (expected {}); not a close, discarding",
+                    symbol, tradeDate, expectedSession);
+            return false;
+        }
+        resolved.put(symbol, quoted);
+        causes.remove(symbol);
+        return true;
+    }
+
+    private static Map<String, String> causeForAll(List<String> symbols, String cause) {
+        Map<String, String> causes = new HashMap<>();
+        for (String symbol : symbols) {
+            causes.put(symbol, cause);
+        }
+        return causes;
     }
 
     /**
@@ -247,6 +360,7 @@ public class QuoteService {
                                    LocalDate expectedSession,
                                    LatestCandleRepository.LatestCandle cached,
                                    QuotedCandle fetched,
+                                   String refreshCause,
                                    AssetClass assetClass) {
         if (fetched != null) {
             LocalDate tradeDate = fetched.candle().tradeDate();
@@ -272,12 +386,12 @@ public class QuoteService {
                     cached.source(),
                     keySourceFor(cached.source()),
                     staleDays(cached.tradeDate(), expectedSession, assetClass),
-                    null);
+                    refreshCause);
         }
 
         // Nothing cached and nothing fetched. Fail closed: no interpolation, no
         // carry-forward from another symbol, no zero.
-        return SymbolQuote.unavailable(symbol, "no_data");
+        return SymbolQuote.unavailable(symbol, refreshCause == null ? CAUSE_NO_DATA : refreshCause);
     }
 
     /**

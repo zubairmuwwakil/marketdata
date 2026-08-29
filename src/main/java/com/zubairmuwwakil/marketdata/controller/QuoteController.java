@@ -49,6 +49,12 @@ public class QuoteController {
                     reported one. Prices in different currencies must not be summed; this
                     service returns each price in its own currency and does not convert.
 
+                    Pass `refresh=true` to bypass the cache and call the provider for every
+                    symbol. Use it to warm the symbols you are about to read: the provider
+                    fan-out is the expensive, deadline-bound step, and a consumer that reads
+                    cold pays for it under a deadline and is served a cached price it cannot
+                    distinguish from a fresh one.
+
                     Bring your own key: send `X-Provider-Key: PROVIDER=yourkey` (comma-separated
                     for several) to have upstream calls made under your own credential and quota.
                     It is used for the request and never stored. `keySource` on each quote reports
@@ -61,10 +67,14 @@ public class QuoteController {
             @Parameter(description = "Comma-separated symbols, e.g. AAPL,MSFT,VFV.TO", example = "AAPL,MSFT")
             @RequestParam String symbols,
             @Parameter(description = "Instrument type to resolve a provider for")
-            @RequestParam(name = "assetClass", defaultValue = "EQUITY") AssetClass assetClass
+            @RequestParam(name = "assetClass", defaultValue = "EQUITY") AssetClass assetClass,
+            @Parameter(description =
+                    "Bypass the cache and call the provider for every symbol. For warming your "
+                    + "own symbols before a batch read; costs one provider call each.")
+            @RequestParam(name = "refresh", defaultValue = "false") boolean refresh
     ) {
         List<String> requested = Arrays.stream(symbols.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
-        return quoteService.quote(requested, assetClass);
+        return quoteService.quote(requested, assetClass, refresh);
     }
 
     @Operation(

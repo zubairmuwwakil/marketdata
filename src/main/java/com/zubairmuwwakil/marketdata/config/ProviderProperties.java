@@ -59,7 +59,10 @@ public class ProviderProperties {
         private int dailyBudget = 5000;
         private int maxSymbolsPerRequest = 50;
         private int maxConcurrency = 4;
-        private Duration fanOutDeadline = Duration.ofSeconds(8);
+        /** Bounds a background sweep, not a keystroke. See ProviderPropertiesTest for why
+         *  this is 45 s and not 8 s: giving up early does not return faster, it returns
+         *  worse data. Override per environment with the matching *_FANOUT_DEADLINE env var. */
+        private Duration fanOutDeadline = Duration.ofSeconds(45);
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -89,7 +92,10 @@ public class ProviderProperties {
         private int dailyBudget = 10000;
         private int maxSymbolsPerRequest = 50;
         private int maxConcurrency = 4;
-        private Duration fanOutDeadline = Duration.ofSeconds(8);
+        /** Bounds a background sweep, not a keystroke. See ProviderPropertiesTest for why
+         *  this is 45 s and not 8 s: giving up early does not return faster, it returns
+         *  worse data. Override per environment with the matching *_FANOUT_DEADLINE env var. */
+        private Duration fanOutDeadline = Duration.ofSeconds(45);
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -129,7 +135,10 @@ public class ProviderProperties {
 
         /** Total wall-clock budget for one request's fan-out. Anything unresolved
          *  when this expires falls back to cached last-known, labelled stale. */
-        private Duration fanOutDeadline = Duration.ofSeconds(8);
+        /** Bounds a background sweep, not a keystroke. See ProviderPropertiesTest for why
+         *  this is 45 s and not 8 s: giving up early does not return faster, it returns
+         *  worse data. Override per environment with the matching *_FANOUT_DEADLINE env var. */
+        private Duration fanOutDeadline = Duration.ofSeconds(45);
 
         private String userAgent = "Mozilla/5.0 (compatible; MarketLens/1.0)";
 

@@ -338,4 +338,171 @@ class QuoteServiceTest {
         });
         verify(qtProvider).fetchLatestClose("VFV.TO");
     }
+
+    // ---------------------------------------------------------------------
+    // Why a quote is not FRESH.
+    //
+    // Regression cover for the 2026-08 outage: In Unity's nightly cron recorded
+    // PARTIAL valuations for weeks because a cached candle served after a failed
+    // fan-out is byte-identical to one served because the market genuinely has no
+    // newer close. Without a cause on the quote, the consumer cannot tell "we
+    // could not reach the provider" from "there is nothing newer to have", and
+    // the operator has nothing to alert on.
+    // ---------------------------------------------------------------------
+
+    @Test
+    void aFanOutThatBlowsItsDeadlineSaysSoRatherThanLookingLikeMissingMarketData() {
+        providerProperties.getYahoo().setFanOutDeadline(Duration.ofMillis(50));
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("AAPL", cached("AAPL", LocalDate.of(2026, 8, 12), "310.03", "USD")));
+        when(provider.fetchLatestClose("AAPL")).thenAnswer(invocation -> {
+            Thread.sleep(2_000);
+            return Optional.empty();
+        });
+
+        QuoteBatch batch = serviceAt(AFTER_CLOSE).quote(List.of("AAPL"), AssetClass.EQUITY);
+
+        assertThat(batch.quotes()).singleElement().satisfies(q -> {
+            assertThat(q.status()).isEqualTo(QuoteStatus.STALE);
+            assertThat(q.close()).isEqualByComparingTo("310.03");
+            assertThat(q.reason()).isEqualTo("provider_deadline_exceeded");
+        });
+    }
+
+    @Test
+    void aProviderThatThrowsIsReportedAsAnErrorNotAsAnAbsentClose() {
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("VFV.TO", cached("VFV.TO", LocalDate.of(2026, 8, 10), "142.30", "CAD")));
+        when(provider.fetchLatestClose("VFV.TO")).thenThrow(new RuntimeException("Yahoo 503"));
+
+        QuoteBatch batch = serviceAt(AFTER_CLOSE).quote(List.of("VFV.TO"), AssetClass.EQUITY);
+
+        assertThat(batch.quotes()).singleElement()
+                .satisfies(q -> assertThat(q.reason()).isEqualTo("provider_error"));
+    }
+
+    @Test
+    void anExhaustedBudgetIsNamedSoTheCauseIsNotMistakenForAnOutage() {
+        when(quota.tryConsumeOneCall(anyString(), anyInt())).thenReturn(false);
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("AAPL", cached("AAPL", LocalDate.of(2026, 8, 12), "308.00", "USD")));
+
+        QuoteBatch batch = serviceAt(AFTER_CLOSE).quote(List.of("AAPL"), AssetClass.EQUITY);
+
+        assertThat(batch.quotes()).singleElement()
+                .satisfies(q -> assertThat(q.reason()).isEqualTo("budget_exhausted"));
+    }
+
+    @Test
+    void aCacheHitThatNeededNoRefreshCarriesNoCause() {
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("AAPL", cached("AAPL", LocalDate.of(2026, 8, 13), "310.03", "USD")));
+
+        QuoteBatch batch = serviceAt(AFTER_CLOSE).quote(List.of("AAPL"), AssetClass.EQUITY);
+
+        assertThat(batch.quotes()).singleElement().satisfies(q -> {
+            assertThat(q.status()).isEqualTo(QuoteStatus.FRESH);
+            assertThat(q.reason()).isNull();
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // A close is a close.
+    //
+    // Yahoo's daily series includes the session currently trading, so a fetch at
+    // 11am returns a candle dated today whose "close" is simply the price at 11am.
+    // Storing it also freezes it: the cache-miss test is
+    // `cachedTradeDate.isBefore(expectedSession)`, so a candle already dated today
+    // is never refreshed again today, and the intraday number becomes the day's
+    // official close forever.
+    // ---------------------------------------------------------------------
+
+    @Test
+    void aCandleFromTheSessionStillTradingIsNotStoredAsThatDaysClose() {
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("AAPL", cached("AAPL", LocalDate.of(2026, 8, 11), "300.00", "USD")));
+        // 11:00 New York on Aug 13: the last closed session is Aug 12, and Yahoo is
+        // happily offering a half-finished Aug 13 bar.
+        when(provider.fetchLatestClose("AAPL")).thenReturn(Optional.of(new QuotedCandle(
+                "AAPL",
+                new DailyCandle(LocalDate.of(2026, 8, 13), new BigDecimal("311.00"), new BigDecimal("315.00"),
+                        new BigDecimal("310.00"), new BigDecimal("312.75"), 100L),
+                "USD", "YAHOO")));
+
+        QuoteBatch batch = serviceAt(BEFORE_CLOSE).quote(List.of("AAPL"), AssetClass.EQUITY);
+
+        assertThat(batch.quotes()).singleElement().satisfies(q -> {
+            assertThat(q.tradeDate()).isEqualTo(LocalDate.of(2026, 8, 11));
+            assertThat(q.close()).isEqualByComparingTo("300.00");
+            assertThat(q.reason()).isEqualTo("session_in_progress");
+        });
+        verify(upserts, never()).upsertAll(anyString(), anyList(), anyBoolean(), anyString(), any());
+    }
+
+    @Test
+    void cryptoStillAcceptsTheCurrentUtcDayBecauseItNeverStopsTrading() {
+        LatestQuoteProvider cryptoProvider = mock(LatestQuoteProvider.class);
+        when(cryptoProvider.sourceName()).thenReturn("BINANCE");
+        when(registry.quoteProvider(eq(AssetClass.CRYPTO))).thenReturn(cryptoProvider);
+        when(latestCandles.findLatestFor(any())).thenReturn(Map.of());
+        when(cryptoProvider.fetchLatestClose("BTC")).thenReturn(Optional.of(new QuotedCandle(
+                "BTC",
+                new DailyCandle(LocalDate.of(2026, 8, 13), new BigDecimal("61000"), new BigDecimal("63000"),
+                        new BigDecimal("60500"), new BigDecimal("62500"), 10L),
+                "USDT", "BINANCE")));
+
+        QuoteBatch batch = serviceAt(BEFORE_CLOSE).quote(List.of("BTC"), AssetClass.CRYPTO);
+
+        assertThat(batch.quotes()).singleElement().satisfies(q -> {
+            assertThat(q.status()).isEqualTo(QuoteStatus.FRESH);
+            assertThat(q.close()).isEqualByComparingTo("62500");
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // The sweep must be able to overwrite the cache, not defer to it.
+    //
+    // The read path is cache-first, and rightly so. But the cache-miss test is
+    // `cachedTradeDate.isBefore(expectedSession)`, so a candle already dated at the
+    // expected session is never re-fetched — including one captured mid-session
+    // before the in-progress guard existed. Gating the warm sweep on the same test
+    // makes it a no-op in exactly the case where the cache is wrong, which is the
+    // only case that matters.
+    // ---------------------------------------------------------------------
+
+    @Test
+    void aForcedRefreshCallsTheProviderEvenWhenTheCacheAlreadyLooksFresh() {
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("AAPL", cached("AAPL", LocalDate.of(2026, 8, 13), "310.03", "USD")));
+        when(provider.fetchLatestClose("AAPL")).thenReturn(Optional.of(new QuotedCandle(
+                "AAPL",
+                new DailyCandle(LocalDate.of(2026, 8, 13), new BigDecimal("311.00"), new BigDecimal("315.00"),
+                        new BigDecimal("310.00"), new BigDecimal("312.75"), 100L),
+                "USD", "YAHOO")));
+
+        QuoteBatch batch = serviceAt(AFTER_CLOSE).quote(List.of("AAPL"), AssetClass.EQUITY, true);
+
+        assertThat(batch.quotes()).singleElement().satisfies(q -> {
+            assertThat(q.status()).isEqualTo(QuoteStatus.FRESH);
+            assertThat(q.close()).isEqualByComparingTo("312.75");
+        });
+        verify(provider).fetchLatestClose("AAPL");
+        verify(upserts).upsertAll(eq("AAPL"), anyList(), eq(false), eq("YAHOO"), eq("USD"));
+    }
+
+    @Test
+    void aForcedRefreshThatLearnsNothingStillLeavesTheCachedPriceStanding() {
+        when(latestCandles.findLatestFor(any()))
+                .thenReturn(Map.of("AAPL", cached("AAPL", LocalDate.of(2026, 8, 13), "310.03", "USD")));
+        when(provider.fetchLatestClose("AAPL")).thenThrow(new RuntimeException("Yahoo 503"));
+
+        QuoteBatch batch = serviceAt(AFTER_CLOSE).quote(List.of("AAPL"), AssetClass.EQUITY, true);
+
+        // E4: a refresh that learns nothing changes nothing.
+        assertThat(batch.quotes()).singleElement().satisfies(q -> {
+            assertThat(q.close()).isEqualByComparingTo("310.03");
+            assertThat(q.reason()).isEqualTo("provider_error");
+        });
+        verify(upserts, never()).upsertAll(anyString(), anyList(), anyBoolean(), anyString(), any());
+    }
 }

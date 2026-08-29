@@ -44,14 +44,14 @@ marketdata:
       # symbols costs N requests. These three bound the fan-out.
       max-symbols-per-request: 50
       max-concurrency: 4
-      fan-out-deadline: 8s
+      fan-out-deadline: ${MARKETDATA_FANOUT_DEADLINE:45s}
     binance:
       enabled: ${MARKETDATA_BINANCE_ENABLED:true}
       base-url: ${MARKETDATA_BINANCE_BASE_URL:https://api.binance.com}
       daily-budget: ${MARKETDATA_BINANCE_DAILY_BUDGET:10000}
       max-symbols-per-request: 50
       max-concurrency: 4
-      fan-out-deadline: 8s
+      fan-out-deadline: ${MARKETDATA_FANOUT_DEADLINE:45s}
     questrade:
       enabled: ${MARKETDATA_QUESTRADE_ENABLED:true}
       base-url: ${MARKETDATA_QUESTRADE_BASE_URL:https://api01.iq.questrade.com}
@@ -59,7 +59,7 @@ marketdata:
       daily-budget: ${MARKETDATA_QUESTRADE_DAILY_BUDGET:5000}
       max-symbols-per-request: 50
       max-concurrency: 4
-      fan-out-deadline: 8s
+      fan-out-deadline: ${MARKETDATA_FANOUT_DEADLINE:45s}
 
   retention:
     price-candle-days: 3650

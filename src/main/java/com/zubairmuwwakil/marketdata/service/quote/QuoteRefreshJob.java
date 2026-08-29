@@ -47,14 +47,51 @@ public class QuoteRefreshJob {
         this.maxSymbols = maxSymbols;
     }
 
-    /** 22:30 UTC — after the US close, before the retention sweep at 02:30. */
+    /**
+     * What one sweep achieved.
+     *
+     * <p>Returned rather than logged because the timer below cannot be trusted to
+     * fire: on a free-plan instance that spins down when idle, a container asleep
+     * at 22:30 UTC runs no {@code @Scheduled} method, and a sweep that never ran
+     * is indistinguishable from one that ran perfectly. The HTTP trigger in
+     * QuoteSweepController exists so an external scheduler can drive this and read
+     * back proof it worked.
+     *
+     * @param causes histogram of why non-FRESH symbols were not fresh, keyed by the
+     *               {@code CAUSE_*} vocabulary in QuoteService
+     */
+    public record SweepReport(int symbols, int fresh, int stale, int unavailable, Map<String, Integer> causes) {
+        /** A sweep is healthy when it warmed everything it was asked to warm. */
+        public boolean ok() {
+            return symbols == 0 || fresh == symbols;
+        }
+    }
+
+    /**
+     * Timer entrypoint: 22:30 UTC, after the US close and before the retention
+     * sweep at 02:30.
+     *
+     * <p><strong>Treat this as a fallback, not the mechanism.</strong> On a host
+     * that spins down when idle, a sleeping container fires no timers, so this
+     * method did not run in production at all between deploy and 2026-08-27. The
+     * load-bearing trigger is {@code POST /api/v1/admin/quote-sweep}, driven by an
+     * external scheduler that notices when it fails.
+     *
+     * <p>Void and no-arg because that is Spring's {@code @Scheduled} contract;
+     * {@link #refreshTrackedSymbols()} carries the return value for HTTP callers.
+     */
     @Scheduled(cron = "${marketdata.providers.refresh-cron:0 30 22 * * *}")
-    public void refreshTrackedSymbols() {
+    public void scheduledRefresh() {
+        refreshTrackedSymbols();
+    }
+
+    /** Warms every demand-registered symbol and reports what it achieved. */
+    public SweepReport refreshTrackedSymbols() {
         List<TrackedSymbolRepository.TrackedSymbol> tracked =
                 trackedSymbolRepository.findForRefresh(Integer.MAX_VALUE);
         if (tracked.isEmpty()) {
             log.info("[quote-sweep] no demand-registered symbols; nothing to warm");
-            return;
+            return new SweepReport(0, 0, 0, 0, Map.of());
         }
 
         Map<AssetClass, List<String>> byAssetClass = new LinkedHashMap<>();
@@ -69,7 +106,9 @@ public class QuoteRefreshJob {
         }
 
         int fresh = 0;
+        int stale = 0;
         int unavailable = 0;
+        Map<String, Integer> causes = new LinkedHashMap<>();
 
         for (var entry : byAssetClass.entrySet()) {
             AssetClass assetClass = entry.getKey();
@@ -77,19 +116,28 @@ public class QuoteRefreshJob {
 
             for (int start = 0; start < symbols.size(); start += maxSymbols) {
                 List<String> batch = symbols.subList(start, Math.min(start + maxSymbols, symbols.size()));
-                QuoteBatch result = quoteService.quote(batch, assetClass);
+                // Forced: the sweep exists to correct the cache, so it must not ask the
+                // cache for permission to run. See QuoteService#quote(..., forceRefresh).
+                QuoteBatch result = quoteService.quote(batch, assetClass, true);
                 for (var quote : result.quotes()) {
                     if (quote.status() == QuoteStatus.FRESH) fresh++;
+                    if (quote.status() == QuoteStatus.STALE) stale++;
                     if (quote.status() == QuoteStatus.UNAVAILABLE) unavailable++;
+                    if (quote.status() != QuoteStatus.FRESH && quote.reason() != null) {
+                        causes.merge(quote.reason(), 1, Integer::sum);
+                    }
                 }
             }
         }
 
-        log.info("[quote-sweep] {} symbols swept across {} asset classes, {} fresh, {} unavailable",
-                tracked.size(), byAssetClass.size(), fresh, unavailable);
-        if (fresh == 0) {
-            log.warn("[quote-sweep] resolved nothing — existing prices left untouched, consumers will see STALE");
+        SweepReport report = new SweepReport(tracked.size(), fresh, stale, unavailable, Map.copyOf(causes));
+        log.info("[quote-sweep] {} symbols swept across {} asset classes, {} fresh, {} stale, {} unavailable, causes={}",
+                tracked.size(), byAssetClass.size(), fresh, stale, unavailable, causes);
+        if (!report.ok()) {
+            log.warn("[quote-sweep] {}/{} symbol(s) not warmed — consumers will see STALE. Causes: {}",
+                    tracked.size() - fresh, tracked.size(), causes);
         }
+        return report;
     }
 
     /** Retires symbols nobody has asked about in a long time. The demand set should
